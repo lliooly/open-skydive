@@ -7,6 +7,8 @@ import {
   diagnoseMacBackgroundSupport,
   listMacBackgroundCapabilities,
   performMacBackgroundAction,
+  performMacBackgroundWorkflow,
+  macWorkflowPreview,
 } from '../desktop/mac-background.mjs'
 import { searchNotesBackground } from '../desktop/notes-search.mjs'
 import { launchMacBgFixturePair } from './fixtures/mac-bg/launch.mjs'
@@ -1209,3 +1211,218 @@ test(
     }
   },
 )
+
+function draftRequest() {
+  return {
+    pid: TARGET_PID,
+    bundleId: TARGET_BUNDLE,
+    windowId: 555,
+    steps: [
+      { operation: 'fill', nativeId: 'draft.title', text: '周五计划 🚀' },
+      { operation: 'toggle', nativeId: 'bg.sync.checkbox', title: 'Enable sync', desired: true },
+      {
+        operation: 'press',
+        nativeId: 'bg.increment.button',
+        title: 'Increment counter',
+        verifyId: 'bg.counter.label',
+        expected: 'count=1',
+      },
+    ],
+  }
+}
+
+function draftFixture() {
+  const request = draftRequest()
+  const clock = makeClock()
+  const stop = new AbortController()
+  const field = {
+    AXRole: 'AXTextField',
+    AXIdentifier: 'draft.title',
+    AXEnabled: true,
+    AXHidden: false,
+    AXWindow: 'win1',
+    AXPosition: { kind: 'point', x: 250, y: 200 },
+    AXSize: { kind: 'size', width: 100, height: 24 },
+    AXValue: '',
+    AXNumberOfCharacters: () => field.AXValue.length,
+  }
+  const api = makeFakeMacBgApi({
+    windowChildren: ['draft', 'cb1', 'btn1', 'lbl1', 'pwd1'],
+    extraNodes: { draft: field },
+  })
+  api.textWritable = () => true
+  api.setTextValue = (ref, text) => {
+    assert.equal(ref, 'draft')
+    field.AXValue = text
+    return true
+  }
+  const context = {
+    platform: 'darwin',
+    signal: stop.signal,
+    ...clock,
+    scope: () => ({ area: AREA, front: FRONT_PID }),
+    policy: { revision: 1, matchAppPolicy: () => 'allow' },
+  }
+  async function run() {
+    const result = await performMacBackgroundWorkflow(request, context, api)
+    assert.equal(api.activeRefs, 0)
+    assert.equal(result.fallback, 'none')
+    assert.ok(!JSON.stringify(result).includes('周五计划'))
+    return result
+  }
+  return { api, field, context, request, stop, run }
+}
+
+test('workflow preview binds a short fixed plan with one final verified press', () => {
+  const request = draftRequest()
+  const preview = macWorkflowPreview(request)
+  request.steps[0].text = 'replacement'
+  assert.deepEqual(preview, draftRequest())
+  const [fill, toggle, press] = request.steps
+  for (const steps of [
+    [],
+    [fill, fill],
+    [press, toggle],
+    [{ ...fill, text: 'hello\0world' }],
+    [{ ...fill, target: { pid: 1 } }],
+    [{ ...press, verifyId: press.nativeId }],
+    [{ ...toggle, desired: 1 }],
+    [{ operation: 'notes-search' }],
+    [{ ...fill, text: 'a\nb' }],
+    [{ ...press, expected: undefined }],
+    Array(5).fill(fill),
+  ]) {
+    assert.throws(() => macWorkflowPreview({ ...request, steps }))
+  }
+})
+
+test('workflow permits concurrent foreground activity and verifies all three effects once', async () => {
+  const { api, field, context, run } = draftFixture()
+  const sleep = context.sleep
+  context.sleep = async (ms) => {
+    api.state.cursor.x++
+    api.state.keyCounter++
+    await sleep(ms)
+  }
+  assert.deepEqual(await run(), {
+    outcome: 'verified',
+    reason: 'workflow-complete',
+    completed: 3,
+    attempts: 3,
+    fallback: 'none',
+  })
+  assert.equal(field.AXValue, '周五计划 🚀')
+  assert.equal(api.state.checkboxValue, 1)
+  assert.equal(api.state.pressCount, 1)
+})
+
+test('workflow preflights every selector and refuses unsafe or stale targets before filling', async () => {
+  for (const fault of [
+    (f) => {
+      f.stop.abort()
+    },
+    (f) => {
+      f.field.AXValue = 'manual'
+    },
+    (f) => {
+      f.field.AXSubrole = 'AXSecureTextField'
+    },
+    (f) => {
+      f.api.textWritable = () => false
+    },
+    (f) => {
+      f.request.steps[2].verifyId = 'missing'
+    },
+    (f) => {
+      f.request.steps[2].title = 'Different action'
+    },
+    (f) => {
+      f.request.steps[2].expected = 'count=0'
+    },
+    (f) => {
+      f.context.policy.matchAppPolicy = () => 'observe-only'
+    },
+    (f) => {
+      f.context.scope = () => null
+    },
+    (f) => {
+      f.context.platform = 'linux'
+    },
+  ]) {
+    const fixture = draftFixture()
+    fault(fixture)
+    assert.equal((await fixture.run()).attempts, 0)
+    assert.equal(fixture.api.performCalls.length, 0)
+  }
+})
+
+test('workflow stops on a field edit, revocation or focus loss between steps', async () => {
+  for (const fault of [
+    (f) => {
+      f.field.AXValue = 'manual'
+    },
+    (f) => {
+      f.api.state.frontPid = TARGET_PID
+    },
+    (f) => {
+      f.api.state.focusedElem = 'other'
+    },
+    (f) => {
+      f.context.policy.revision++
+    },
+    (f) => {
+      f.stop.abort()
+    },
+    (f) => {
+      f.api.state.esc = true
+    },
+    (f) => {
+      f.api.state.cgWinId++
+    },
+    (f) => {
+      f.api.state.screenLocked = true
+    },
+  ]) {
+    const f = draftFixture()
+    const sleep = f.context.sleep
+    f.context.sleep = async (ms) => {
+      if (f.api.state.checkboxValue) fault(f)
+      await sleep(ms)
+    }
+    const result = await f.run()
+    assert.notEqual(result.outcome, 'verified')
+    assert.equal(result.attempts, 2)
+    assert.equal(f.api.state.pressCount, 0)
+  }
+})
+
+test('workflow never retries an unconfirmed press or continues after an uncertain write', async () => {
+  const f = draftFixture()
+  f.request.steps[2].expected = 'count=2'
+  const result = await f.run()
+  assert.equal(result.outcome, 'unknown')
+  assert.equal(result.completed, 2)
+  assert.equal(f.api.state.pressCount, 1)
+  const lost = draftFixture()
+  lost.api.setTextValue = () => false
+  assert.equal((await lost.run()).outcome, 'unknown')
+  assert.equal(lost.api.performCalls.length, 0)
+})
+
+test('workflow preserves a manual edit immediately before dispatch and skips a satisfied toggle', async () => {
+  const f = draftFixture()
+  const sleep = f.context.sleep
+  f.context.sleep = async (ms) => {
+    f.field.AXValue = 'mine'
+    await sleep(ms)
+  }
+  assert.equal((await f.run()).attempts, 0)
+  assert.equal(f.field.AXValue, 'mine')
+  const done = draftFixture()
+  done.api.state.checkboxValue = 1
+  assert.equal((await done.run()).attempts, 2)
+  assert.deepEqual(
+    done.api.performCalls.map((call) => call.ref),
+    ['btn1'],
+  )
+})

@@ -5,7 +5,8 @@ import Foundation
 // Usage: fixture --role foreground
 //        fixture --role target --fg-pid <pid>
 let app = NSApplication.shared
-app.setActivationPolicy(.regular)
+let passive = CommandLine.arguments.contains("--passive")
+app.setActivationPolicy(passive ? .accessory : .regular)
 
 let args = CommandLine.arguments
 func argValue(_ flag: String) -> String? {
@@ -233,11 +234,17 @@ class TargetController: NSObject {
             }
         }
 
-        win.orderFrontRegardless()
+        if passive {
+            win.ignoresMouseEvents = true
+            win.orderBack(nil)
+        } else {
+            win.orderFrontRegardless()
+        }
         return win
     }
 
     @objc func onCheckbox() {
+        if mode == "edit-draft" { targetField.stringValue = "manual edit" }
         if mode == "steal-focus" {
             app.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
@@ -277,6 +284,7 @@ class TargetController: NSObject {
             "pressCount": pressCount,
             "label": counterLabel.stringValue,
             "duplicatePresses": duplicatePresses,
+            "manualEditPreserved": targetField.stringValue == "manual edit",
             "targetTextEmpty": targetField.stringValue.isEmpty,
             "events": events,
         ]

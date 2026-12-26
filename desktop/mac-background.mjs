@@ -314,6 +314,7 @@ export function macBackgroundApi() {
   koffi.load('/System/Library/Frameworks/AppKit.framework/AppKit')
   const objc = koffi.load('/usr/lib/libobjc.A.dylib')
 
+  const settable = as.func('int32_t AXUIElementIsAttributeSettable(void *, void *, _Out_ uint8_t *)')
   const performFn = as.func('int32_t AXUIElementPerformAction(void *, void *)')
   const copyActionsFn = as.func('int32_t AXUIElementCopyActionNames(void *, _Out_ void **)')
   const strCreate = cf.func('void *CFStringCreateWithCString(void *, const char *, uint32_t)')
@@ -392,6 +393,11 @@ export function macBackgroundApi() {
     ...base,
     screenLocked: macScreenLocked,
     frontmostPid,
+    setTextValue: base.setSearchValue,
+    textWritable(elem) {
+      const out = Buffer.alloc(1)
+      return settable(elem, actionKey('AXValue'), out) === 0 && out[0] === 1
+    },
     performAction(elem, actionName) {
       const k = actionKey(actionName)
       if (!elem || !k) return { err: -25200, ok: false }
@@ -771,6 +777,7 @@ function createIsolationTracker({ api, scope, now, initialFrontPid, targetPid = 
     init,
     sample,
     status,
+    focusPreserved: () => !samplerBroken && focus.preserved === true,
     evidence: () => ({ focus: { ...focus, changes: [...focus.changes] }, pointer: { ...pointer }, input: { ...input } }),
     close,
   }
@@ -860,7 +867,10 @@ function findMatchingControls({
         timedOut = true
         break
       }
-      if (visited >= maxVisited) break
+      if (visited >= maxVisited) {
+        if (selector.requireComplete) timedOut = true
+        break
+      }
       const { ref, owned, depth, context } = queue[head++]
       visited++
       let keep = false
@@ -999,7 +1009,7 @@ function findMatchingControls({
   return { ok: true, match: matches[0] }
 }
 
-function resolveBackgroundPlan(request = {}, context = {}, api) {
+function resolveBackgroundPlan(request = {}, context = {}, api, workflow = false) {
   const now = context.now ?? (() => performance.now())
   const platform = context.platform ?? process.platform
   const opName = request.operation
@@ -1024,7 +1034,7 @@ function resolveBackgroundPlan(request = {}, context = {}, api) {
   })
 
   if (platform !== 'darwin') return refuse('unsupported-platform')
-  const spec = OPERATION_MAP.get(opName)
+  const spec = workflow && opName === 'fill' ? { roles: ['AXTextField'] } : OPERATION_MAP.get(opName)
   if (!spec) return refuse('unsupported-operation')
   if (opName === 'notes-search') {
     if (!api.isTrusted()) return refuse('permission-denied')
@@ -1143,7 +1153,7 @@ function resolveBackgroundPlan(request = {}, context = {}, api) {
       return refuse('control-hidden')
     }
 
-    if (typeof api.copyActionNames === 'function') {
+    if (opName !== 'fill' && typeof api.copyActionNames === 'function') {
       budget.apply(controlMatch.ref)
       const actionsRes = api.copyActionNames(controlMatch.ref)
       if (actionsRes.err === AX_ERR_CANNOT_COMPLETE) return refuse('preflight-timeout')
@@ -1173,6 +1183,7 @@ function resolveBackgroundPlan(request = {}, context = {}, api) {
             title: vSel.title,
             role: vSel.role,
             context: vSel.context,
+            requireComplete: workflow,
           },
           allowedRoles: vAllowed,
           maxDepth: request.maxDepth ?? DEFAULT_MAX_DEPTH,
@@ -1275,10 +1286,7 @@ export function diagnoseMacBackgroundSupport(request = {}, context = {}, api = n
         baseline: { before: plan.before, expected: plan.expected },
       }
     } finally {
-      if (plan.verifyMatch?.owned) effectiveApi.release(plan.verifyMatch.ref)
-      if (plan.controlMatch?.owned) effectiveApi.release(plan.controlMatch.ref)
-      if (plan.winElem) effectiveApi.release(plan.winElem)
-      effectiveApi.release(plan.appElem)
+      releasePlan(effectiveApi, plan)
     }
   } finally {
     if (ownsApi) effectiveApi.close?.()
@@ -1741,16 +1749,249 @@ export async function performMacBackgroundAction(request = {}, context = {}, api
         evidence: tracker.evidence(),
       }
     } finally {
-      if (plan?.ok) {
-        if (plan.verifyMatch?.owned) effectiveApi.release(plan.verifyMatch.ref)
-        if (plan.controlMatch?.owned) effectiveApi.release(plan.controlMatch.ref)
-        if (plan.winElem) effectiveApi.release(plan.winElem)
-        if (plan.appElem) effectiveApi.release(plan.appElem)
-      }
+      if (plan?.ok) releasePlan(effectiveApi, plan)
       tracker.close()
     }
   } finally {
     if (ownsApi) effectiveApi.close?.()
+  }
+}
+
+// Workflow-only selectors are exact AXIdentifiers. Never expose the text in evidence.
+const workflowRoles = { fill: 'AXTextField', toggle: 'AXCheckBox', press: 'AXButton' }
+const workflowId = (s) => typeof s === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(s)
+const workflowText = (s) =>
+  typeof s === 'string' &&
+  s.trim() &&
+  s.length <= 200 &&
+  s.isWellFormed() &&
+  !/[\p{Cc}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]/u.test(s)
+
+export function macWorkflowPreview(input) {
+  const { pid, bundleId, windowId, steps } = input ?? {}
+  const invalid = () => {
+    throw Error('Invalid macOS background workflow')
+  }
+  if (Object.keys(input ?? {}).some((key) => !['pid', 'bundleId', 'windowId', 'steps'].includes(key))) invalid()
+  if (
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    pid > 0x7fffffff ||
+    pid === process.pid ||
+    !workflowId(bundleId) ||
+    !Number.isSafeInteger(windowId) ||
+    windowId <= 0 ||
+    !Array.isArray(steps) ||
+    !steps.length ||
+    steps.length > 4
+  )
+    invalid()
+  const ids = new Set()
+  const actions = Array.from(steps, (step, index) => {
+    const { operation, nativeId, title, text, desired, verifyId, expected } = step ?? {}
+    if (!workflowId(nativeId) || ids.has(nativeId)) invalid()
+    ids.add(nativeId)
+    const fields =
+      operation === 'fill'
+        ? ['text']
+        : operation === 'toggle'
+          ? ['title', 'desired']
+          : ['title', 'verifyId', 'expected']
+    if (Object.keys(step).some((key) => !['operation', 'nativeId', ...fields].includes(key))) invalid()
+    if (operation === 'fill' && workflowText(text)) return { operation, nativeId, text }
+    if (!workflowText(title) || title.trim() !== title || title.length > 120) invalid()
+    if (operation === 'toggle' && typeof desired === 'boolean') return { operation, nativeId, title, desired }
+    if (
+      operation === 'press' &&
+      index === steps.length - 1 &&
+      workflowId(verifyId) &&
+      !ids.has(verifyId) &&
+      workflowText(expected) &&
+      expected.trim() === expected
+    ) {
+      return { operation, nativeId, title, verifyId, expected }
+    }
+    invalid()
+  })
+  return { pid, bundleId, windowId, steps: actions }
+}
+
+function releasePlan(api, plan) {
+  if (plan.verifyMatch?.owned) api.release(plan.verifyMatch.ref)
+  if (plan.controlMatch?.owned) api.release(plan.controlMatch.ref)
+  if (plan.winElem) api.release(plan.winElem)
+  if (plan.appElem) api.release(plan.appElem)
+}
+
+export async function performMacBackgroundWorkflow(input, context, injectedApi) {
+  const { steps, ...target } = macWorkflowPreview(input)
+  const { signal, policy, scope, now = () => performance.now(), sleep = defaultSleep } = context
+  const plans = []
+  let completed = 0
+  let attempts = 0
+  let pending = false
+  const result = (outcome, reason) => ({ outcome, reason, completed, attempts, fallback: 'none' })
+  if ((context.platform ?? process.platform) !== 'darwin') return result('failed', 'unsupported-platform')
+  if (!policy?.matchAppPolicy || !scope) return result('failed', 'control-unavailable')
+  const api = injectedApi ?? macBackgroundApi()
+  const tracker = createIsolationTracker({ api, scope, now, targetPid: target.pid })
+  class WorkflowStop extends Error {}
+  const halt = (reason) => {
+    throw new WorkflowStop(reason)
+  }
+  const deadline = now() + 8000
+  const timeout = (ref) => api.setTimeout?.(ref, 0.1)
+  const value = (ref, key) => readScalar(api, ref, key, timeout).value
+  function guard() {
+    if (signal?.aborted) halt('stopped')
+    if (now() >= deadline) halt('workflow-timeout')
+    const { ok, sample, scoped } = tracker.sample()
+    if (!ok || !validRect(scoped?.area) || !Number.isInteger(scoped.front) || scoped.front <= 0)
+      halt('control-unavailable')
+    if (!api.isTrusted()) halt('permission-denied')
+    if (sample?.screenLocked) halt('screen-locked')
+    if (sample?.esc) halt('stopped')
+    if (
+      scoped.panelFocused ||
+      scoped.front === process.pid ||
+      scoped.front !== sample?.frontPid ||
+      scoped.front === target.pid ||
+      !tracker.focusPreserved()
+    )
+      halt('isolation-lost')
+    if (!plans.length) return
+    const first = plans[0]
+    const live = checkPolicy(policy, first.identity, first.policyRevision)
+    if (!live.ok) halt(live.reason)
+    const win = confirmOnScreenWindow(
+      api,
+      target.pid,
+      target.windowId,
+      target.bundleId,
+      null,
+      scoped.area,
+      first.windowRect,
+    )
+    if (!win.ok) halt(win.reason)
+  }
+  function matches(i, done) {
+    const { operation, desired, text, expected, nativeId, verifyId } = steps[i]
+    const { controlMatch, verifyMatch, winElem, before } = plans[i]
+    const ref = controlMatch.ref
+    for (const [element, id, role] of [
+      [ref, nativeId, workflowRoles[operation]],
+      ...(verifyMatch ? [[verifyMatch.ref, verifyId, 'AXStaticText']] : []),
+    ]) {
+      const win = readElement(api, element, 'AXWindow', timeout)
+      try {
+        if (
+          !win.ref ||
+          !api.equal(win.ref, winElem) ||
+          api.getWindowId(winElem) !== target.windowId ||
+          value(element, 'AXIdentifier') !== id ||
+          value(element, 'AXRole') !== role ||
+          value(element, 'AXHidden') === true
+        )
+          halt('control-changed')
+      } finally {
+        if (win.ref) api.release(win.ref)
+      }
+    }
+    if (!done) {
+      const { rect } = readRect(api, ref, timeout)
+      if (!rectInside(rect, plans[i].windowRect, 4)) halt('control-hidden')
+    }
+    if (operation !== 'fill' && value(ref, 'AXTitle') !== steps[i].title) halt('control-changed')
+    if (!done && value(ref, 'AXEnabled') !== true) halt('control-disabled')
+    if (operation === 'fill') {
+      const sub = readScalar(api, ref, 'AXSubrole', timeout)
+      if (
+        (sub.err && sub.err !== AX_ERR_ATTRIBUTE_UNSUPPORTED && sub.err !== AX_ERR_NO_VALUE) ||
+        sub.value ||
+        !api.textWritable(ref)
+      )
+        halt('unsupported-field')
+      const content = done ? text : ''
+      return value(ref, 'AXNumberOfCharacters') === content.length && value(ref, 'AXValue') === content
+    }
+    if (operation === 'toggle')
+      return readControlState(operation, api, ref, timeout).value === (done ? desired : before)
+    return value(verifyMatch.ref, 'AXValue') === (done ? expected : before)
+  }
+  try {
+    if (signal?.aborted) halt('stopped')
+    const initial = tracker.init()
+    if (!initial.ok || !initial.sample?.frontPid || initial.sample.frontPid !== initial.scoped?.front)
+      halt('control-unavailable')
+    if (initial.sample.esc || initial.sample.screenLocked) halt('stopped')
+    for (const step of steps) {
+      guard()
+      const { operation, nativeId, desired, verifyId, expected } = step
+      const control = { nativeId, role: workflowRoles[operation], requireComplete: true }
+      const verify = verifyId && { nativeId: verifyId, role: 'AXStaticText', expectedValue: expected }
+      const plan = resolveBackgroundPlan(
+        { operation, target: { ...target, control, desired, verify } },
+        context,
+        api,
+        true,
+      )
+      if (!plan.ok) halt(plan.reason)
+      plans.push(plan)
+      if (
+        !api.equal(plan.winElem, plans[0].winElem) ||
+        !sameRect(plan.windowRect, plans[0].windowRect) ||
+        plan.policyRevision !== plans[0].policyRevision
+      )
+        halt('scope-changed')
+      if (operation === 'press' && plan.before === expected) halt('stale-verification')
+      if (!matches(plans.length - 1, false)) halt('control-changed')
+    }
+    // Hold one focus baseline across all steps. Foreground typing and pointer
+    // motion are expected here. Only the workflow uses this focus-only rule.
+    for (const [i, step] of steps.entries()) {
+      await sleep(DEFAULT_SAMPLE_INTERVAL_MS, signal)
+      guard()
+      const plan = plans[i]
+      for (let j = 0; j <= i; j++) if (!matches(j, j < i)) halt('control-changed')
+      if (step.operation === 'toggle' && plan.before === step.desired) {
+        completed++
+        continue
+      }
+      guard()
+      const ref = plan.controlMatch.ref
+      if (!matches(i, false)) halt('control-changed')
+      if (now() >= deadline) halt('workflow-timeout')
+      if (signal?.aborted) halt('stopped')
+      attempts++
+      pending = true
+      const sent = step.operation === 'fill' ? api.setTextValue(ref, step.text) : api.performAction(ref, 'AXPress').ok
+      if (!sent) halt('dispatch-uncertain')
+      const start = now()
+      while (true) {
+        await sleep(DEFAULT_SAMPLE_INTERVAL_MS, signal)
+        guard()
+        const elapsed = now() - start
+        // A workflow samples the foreground and independently checks several
+        // AX attributes. Bound readback with the full native action budget.
+        if (elapsed >= DEFAULT_ACTION_TIMEOUT_MS) halt('verification-timeout')
+        if (elapsed >= DEFAULT_ISOLATION_WINDOW_MS && matches(i, true)) {
+          guard()
+          break
+        }
+      }
+      pending = false
+      completed++
+    }
+    return result('verified', 'workflow-complete')
+  } catch (error) {
+    return result(
+      pending ? 'unknown' : 'stopped',
+      error instanceof WorkflowStop ? error.message : 'control-unavailable',
+    )
+  } finally {
+    for (const plan of plans) releasePlan(api, plan)
+    tracker.close()
+    if (!injectedApi) api.close()
   }
 }
 
@@ -1771,6 +2012,14 @@ export function createMacBackgroundRunner({ scope, policy, apiFactory = macBackg
     },
     diagnose(request, options = {}) {
       return diagnoseMacBackgroundSupport(request, { scope, policy, ...options })
+    },
+    async workflow(request, options = {}) {
+      const api = process.platform === 'darwin' ? apiFactory() : null
+      try {
+        return await performMacBackgroundWorkflow(request, { scope, policy, ...options }, api)
+      } finally {
+        api?.close?.()
+      }
     },
     perform(request, options = {}) {
       return performMacBackgroundAction(request, { scope, policy, ...options })

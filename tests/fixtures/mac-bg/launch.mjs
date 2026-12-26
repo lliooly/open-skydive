@@ -107,3 +107,23 @@ export async function launchMacBgFixturePair() {
     throw err
   }
 }
+
+export async function launchPassiveMacTarget() {
+  const dir = mkdtempSync(join(tmpdir(), 'skydive-mac-workflow-'))
+  let target
+  try {
+    const raw = join(dir, 'fixture-bin')
+    execFileSync('swiftc', [FIXTURE_SOURCE, '-o', raw], { stdio: 'pipe', timeout: 30000 })
+    const exec = makeAppBundle(dir, 'TargetFixture', TARGET_BUNDLE_ID, raw)
+    target = spawnFixtureProcess(exec, ['--role', 'target', '--passive'])
+    const ready = await target.nextMessage()
+    return { target, ready, cleanup }
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+  function cleanup() {
+    target?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
