@@ -1426,3 +1426,21 @@ test('workflow preserves a manual edit immediately before dispatch and skips a s
     ['btn1'],
   )
 })
+
+test('workflow verifies an AXPress reply timeout by effect only, without a second press', async () => {
+  for (const observed of [true, false]) {
+    const f = draftFixture()
+    const perform = f.api.performAction
+    f.api.performAction = (ref, action) => {
+      const result = perform(ref, action)
+      if (ref !== 'btn1') return result
+      if (!observed) f.api.state.counterLabel = 'count=0'
+      return { err: -25204, ok: false }
+    }
+    const result = await f.run()
+    assert.equal(result.outcome, observed ? 'verified' : 'unknown')
+    assert.equal(result.completed, observed ? 3 : 2)
+    assert.equal(f.api.state.pressCount, 1)
+    assert.equal(result.attempts, 3)
+  }
+})

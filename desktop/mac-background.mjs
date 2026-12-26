@@ -366,8 +366,9 @@ export function macBackgroundApi() {
   }
 
   const frontmostPid = () => {
-    // Pump CFRunLoop once so NSWorkspace.frontmostApplication stays fresh in headless Node processes too.
-    runInMode(kDefaultRunLoopMode, 0, true)
+    // Headless Node needs a pump to refresh NSWorkspace. Electron already
+    // runs AppKit. A nested pump can deliver window callbacks inside this FFI call.
+    if (process.type !== 'browser') runInMode(kDefaultRunLoopMode, 0, true)
     const pool = poolPush()
     try {
       const app = workspace && objMsg(workspace, frontSel)
@@ -1964,8 +1965,14 @@ export async function performMacBackgroundWorkflow(input, context, injectedApi) 
       if (signal?.aborted) halt('stopped')
       attempts++
       pending = true
-      const sent = step.operation === 'fill' ? api.setTextValue(ref, step.text) : api.performAction(ref, 'AXPress').ok
-      if (!sent) halt('dispatch-uncertain')
+      if (step.operation === 'fill') {
+        if (!api.setTextValue(ref, step.text)) halt('dispatch-uncertain')
+      } else {
+        const sent = api.performAction(ref, 'AXPress')
+        // AppKit can finish a press after the AX reply deadline. Only observe
+        // the approved effect below, never send a second press.
+        if (!sent.ok && sent.err !== AX_ERR_CANNOT_COMPLETE) halt('dispatch-uncertain')
+      }
       const start = now()
       while (true) {
         await sleep(DEFAULT_SAMPLE_INTERVAL_MS, signal)

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { macBackgroundApi, performMacBackgroundWorkflow } from '../desktop/mac-background.mjs'
-import { launchPassiveMacTarget, TARGET_BUNDLE_ID } from './fixtures/mac-bg/launch.mjs'
+import { launchPassiveMacTarget, draftWorkflow, stableForeground } from './fixtures/mac-bg/launch.mjs'
 
 for (const mode of ['normal', 'edit-draft', 'withhold-verify']) {
   test(
@@ -12,29 +12,14 @@ for (const mode of ['normal', 'edit-draft', 'withhold-verify']) {
     async () => {
       const { target, ready, cleanup } = await launchPassiveMacTarget()
       const api = macBackgroundApi()
-      const front = api.frontmostPid()
       try {
+        const front = await stableForeground(api, ready.pid)
         const area = api.onScreenWindows().find((w) => w.pid === ready.pid && w.id === ready.windowId)?.rect
         assert.ok(area, 'fixture window must be on screen')
         await target.send('mode ' + mode)
         await target.send('arm')
         const result = await performMacBackgroundWorkflow(
-          {
-            pid: ready.pid,
-            windowId: ready.windowId,
-            bundleId: TARGET_BUNDLE_ID,
-            steps: [
-              { operation: 'fill', nativeId: 'bg.target.field', text: '周五计划 🚀' },
-              { operation: 'toggle', nativeId: 'bg.sync.checkbox', title: 'Enable background sync', desired: true },
-              {
-                operation: 'press',
-                nativeId: 'bg.increment.button',
-                title: 'Increment counter',
-                verifyId: 'bg.counter.label',
-                expected: 'count=1',
-              },
-            ],
-          },
+          draftWorkflow(ready),
           { scope: () => ({ front, area }), policy: { revision: 1, matchAppPolicy: () => 'allow' } },
           api,
         )

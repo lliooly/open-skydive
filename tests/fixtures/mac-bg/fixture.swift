@@ -317,6 +317,11 @@ func startTarget() {
                 case "mode":
                     if parts.count >= 2 { controller.mode = String(parts[1]) }
                     jsonLine(["mode": controller.mode])
+                case "snapshot" where passive:
+                    jsonLine(controller.auditPayload())
+                case "clear-test-field" where passive:
+                    controller.targetField.stringValue = ""
+                    jsonLine(["empty": controller.targetField.stringValue.isEmpty])
                 case "reset-checkbox":
                     controller.checkbox.state = .off
                     jsonLine(["checkbox": 0])

@@ -127,3 +127,47 @@ export async function launchPassiveMacTarget() {
     rmSync(dir, { recursive: true, force: true })
   }
 }
+
+export function draftWorkflow(ready) {
+  return {
+    pid: ready.pid,
+    windowId: ready.windowId,
+    bundleId: TARGET_BUNDLE_ID,
+    steps: [
+      { operation: 'fill', nativeId: 'bg.target.field', text: '周五计划 🚀' },
+      { operation: 'toggle', nativeId: 'bg.sync.checkbox', title: 'Enable background sync', desired: true },
+      {
+        operation: 'press',
+        nativeId: 'bg.increment.button',
+        title: 'Increment counter',
+        verifyId: 'bg.counter.label',
+        expected: 'count=1',
+      },
+    ],
+  }
+}
+
+// Allow window creation and foreground transitions to settle before arming.
+// Once armed, a stop or loss of focus fails the trial without a retry.
+export async function stableForeground(api, targetPid) {
+  let front
+  let consecutive = 0
+  for (let i = 0; i < 60; i++) {
+    const sample = api.sampleIsolation()
+    if (
+      !sample.frontPid ||
+      sample.frontPid === targetPid ||
+      sample.frontPid === process.pid ||
+      sample.screenLocked ||
+      sample.esc ||
+      sample.frontPid !== front
+    ) {
+      consecutive = 0
+    } else if (++consecutive === 6) {
+      return front
+    }
+    front = sample.frontPid
+    await new Promise((resolve) => setTimeout(resolve, 75))
+  }
+  throw Error('Need a stable foreground application with Esc released before the test starts')
+}

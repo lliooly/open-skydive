@@ -98,6 +98,7 @@ const sources = {
     'main.mjs',
     'model-effort.mjs',
     'native-file-ops.mjs',
+    'native-approval.mjs',
     'native-menu.mjs',
     'ocr-comparison.mjs',
     'ocr.mjs',

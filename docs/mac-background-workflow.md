@@ -45,3 +45,24 @@ The second command needs macOS, Swift and Accessibility access. Keep another app
 - Normal run fills the field, checks the box and increments the counter once.
 - A simulated edit after checking the box survives. The counter stays at zero.
 - Suppressing the label update leaves the outcome unknown. The counter still increments exactly once.
+
+### Native approval and cancellation
+
+Run the opt-in approval test from an interactive macOS session with Accessibility access and Swift installed. Keep the same app and field focused and avoid Esc during the test.
+
+```sh
+SKYDIVE_MAC_APPROVAL_LIVE=1 node --test tests/mac-approval.test.mjs
+```
+
+A temporary Electron profile loads the desktop preload in a sandboxed renderer. The test uses real IPC, the shared approval controller, native confirmation sheets and a disposable AppKit form. The driver clicks only the sheet attached to its own test window. The test host supplies the desktop authorization, policy revision and window scope. It simulates waiting for the original foreground app and requests cancellation through the renderer immediately after the first native write.
+
+| Case | Expected result |
+| --- | --- |
+| Cancel the prompt | No action |
+| Stop with approval pending | Duplicate request refused, sheet closed, no action |
+| Change policy before Allow | Approval invalidated, no action |
+| Stop while waiting for foreground return | No action |
+| Stop immediately after filling | One write, outcome unknown, no toggle or button press |
+| Allow once | Three verified steps, counter advances once |
+
+The test reads the form while approval is pending and checks again after each result. A timed-out AXPress reply can still correspond to a completed action. The runner checks the requested effect without retrying.
